@@ -15,28 +15,32 @@ from sid_bench_gui import (
 from sid_instruments import InstrumentHub, InstrumentSnapshot, SupplyChannel, VisaInstrument
 
 
+_KEEP_ALIVE: list = []
+
+
 @pytest.fixture(autouse=True)
 def clean_qt_state(tmp_path, monkeypatch):
     # No GUI test may ever touch the operator's configured campaign workbook.
     monkeypatch.setenv("KICKSTART_WORKBOOK_PATH", str(tmp_path / "pytest_campaign.xlsx"))
-    config_file = Path(__file__).resolve().parent / "bench_config.json"
+    # Nor may it read the operator's bench_config.json: its last-used Target Vin
+    # (e.g. 54 V) trips the Vin safety popup against the 48 V simulator.
+    import sid_bench_gui
+    monkeypatch.setattr(sid_bench_gui, "CONFIG_PATH", tmp_path / "bench_config.json")
     yield
-    if config_file.exists():
-        try:
-            import json
-            data = json.loads(config_file.read_text(encoding="utf-8"))
-            if data.get("working_current_cap_a") != 60.0:
-                data["working_current_cap_a"] = 60.0
-                config_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        except Exception:
-            pass
     try:
         from PyQt6 import QtCore, QtWidgets
         app = QtWidgets.QApplication.instance()
         if app is not None:
+            # Let background tasks finish, then close this test's windows but keep
+            # them alive: letting the GC destroy them mid-way through a later test
+            # crashed the run with an access violation.
             pool = QtCore.QThreadPool.globalInstance()
             if pool is not None:
-                pool.waitForDone(1000)
+                pool.waitForDone(10000)
+            app.processEvents()
+            for widget in app.topLevelWidgets():
+                widget.close()
+                _KEEP_ALIVE.append(widget)
             app.processEvents()
     except Exception:
         pass
@@ -180,7 +184,7 @@ def test_switching_frequency_is_shown_in_khz_and_stored_in_hz():
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([""])
     window = MainWindow()
     assert window.frequency.suffix() == " kHz"
-    assert window.frequency.value() == pytest.approx(float(window.config["frequency_hz"]) / 1000.0)
+    assert window.frequency.value() == pytest.approx(float(window.config.get("frequency_hz", 100_000)) / 1000.0)
     window.frequency.setValue(200.0)
     assert window.frequency.text() == "200 kHz"
     settings = window._collect_settings(manual=True)
@@ -4267,3 +4271,35 @@ def test_vin_safety_manual_set_and_step_mode(monkeypatch):
 
     window.close()
 
+
+
+def test_history_star_toggle_and_starred_only_filter(tmp_path: Path):
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PyQt6 import QtWidgets
+    from sid_bench_gui import MainWindow, WorkbookStore
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([""])
+    store = WorkbookStore(tmp_path / "star_campaign.xlsx")
+    store.create_run(run_record("RUN-A-00001"))
+    store.create_run(run_record("RUN-B-00002"))
+    window = MainWindow()
+    window.store = store
+    window.config["starred_runs"] = []
+    window.history_starred_only.setChecked(False)
+    window._load_history()
+    row_a = next(r for r in range(window.history_table.rowCount()) if window._history_row_run_id(r) == "RUN-A-00001")
+
+    window.history_table.selectRow(row_a)
+    window._history_toggle_star()
+    assert window.config["starred_runs"] == ["RUN-A-00001"]
+    assert window.history_table.verticalHeaderItem(row_a).text().startswith("★")
+    assert window.history_star_btn.text() == "☆ Unstar"
+
+    window.history_starred_only.setChecked(True)
+    assert [window._history_row_run_id(r) for r in range(window.history_table.rowCount())] == ["RUN-A-00001"]
+
+    window.history_table.selectRow(0)
+    window._history_toggle_star()
+    assert window.config["starred_runs"] == []
+    assert window.history_table.rowCount() == 0
+    window.close()

@@ -693,7 +693,7 @@ class WorkbookStore:
                 if "Events" in workbook.sheetnames:
                     e_sheet = workbook["Events"]
                     for evt in events_to_log:
-                        e_sheet.append([WorkbookStore._as_cell(evt.get(name, "")) for name in EVENT_HEADERS])
+                        WorkbookStore._append(e_sheet, EVENT_HEADERS, evt)
         return workbook
 
     @staticmethod
@@ -790,7 +790,13 @@ class WorkbookStore:
 
     @staticmethod
     def _append(sheet, headers: list[str], record: dict[str, Any]) -> None:
-        sheet.append([WorkbookStore._as_cell(record.get(name, "")) for name in headers])
+        # Write after the last non-blank row: editors such as Google Sheets pad
+        # the grid with empty rows, and sheet.append() would land below them.
+        row = sheet.max_row
+        while row > 1 and all(cell.value in (None, "") for cell in sheet[row]):
+            row -= 1
+        for col, name in enumerate(headers, start=1):
+            sheet.cell(row + 1, col, WorkbookStore._as_cell(record.get(name, "")))
 
     def create_run(self, record: dict[str, Any]) -> bool:
         with self._lock:
@@ -4825,8 +4831,16 @@ class MainWindow(QtWidgets.QMainWindow):
             }}
         """)
         self.history_del_btn.clicked.connect(self._history_delete)
-        act_row.addWidget(self.history_del_btn)
+        self.history_star_btn = QtWidgets.QPushButton("★ Star")
+        self.history_star_btn.setToolTip("Star or unstar the selected runs")
+        self.history_star_btn.clicked.connect(self._history_toggle_star)
+        self.history_starred_only = QtWidgets.QCheckBox("Starred only")
+        self.history_starred_only.setChecked(bool(self.config.get("history_starred_only", False)))
+        self.history_starred_only.toggled.connect(self._history_starred_only_toggled)
+        act_row.addWidget(self.history_star_btn)
+        act_row.addWidget(self.history_starred_only)
         act_row.addStretch()
+        act_row.addWidget(self.history_del_btn)
         l_layout.addLayout(act_row)
 
         layout.addWidget(left_box, 1)
@@ -4870,6 +4884,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.comp_legend.clear()
 
         selected_rows = sorted(list({idx.row() for idx in self.history_table.selectedIndexes()}))
+        if hasattr(self, "history_star_btn"):
+            starred = self._starred_run_ids()
+            ids = [self._history_row_run_id(row) for row in selected_rows]
+            self.history_star_btn.setEnabled(bool(ids))
+            self.history_star_btn.setText("☆ Unstar" if ids and all(i in starred for i in ids) else "★ Star")
         if hasattr(self, "history_del_btn"):
             if len(selected_rows) > 1:
                 self.history_del_btn.setText(f"Delete {len(selected_rows)} Runs...")
@@ -6510,6 +6529,9 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             self.statusBar().showMessage(str(exc))
             return
+        starred = self._starred_run_ids()
+        if self.history_starred_only.isChecked():
+            runs = [run for run in runs if str(run.get("RunID", "")) in starred]
         self.history_table.setRowCount(len(runs))
         for row, run in enumerate(reversed(runs)):
             run_id = str(run.get("RunID", ""))
@@ -6531,6 +6553,51 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             for c_idx, (_, val) in enumerate(cols, start=1):
                 self.history_table.setItem(row, c_idx, QtWidgets.QTableWidgetItem(val))
+
+            is_starred = run_id in starred
+            header_item = QtWidgets.QTableWidgetItem(f"★ {row + 1}" if is_starred else str(row + 1))
+            if is_starred:
+                header_item.setForeground(QtGui.QColor("#B45309"))
+                for c_idx in range(self.history_table.columnCount()):
+                    self.history_table.item(row, c_idx).setBackground(QtGui.QColor("#FFF7E0"))
+            self.history_table.setVerticalHeaderItem(row, header_item)
+        self._history_selection_changed()
+
+    def _starred_run_ids(self) -> set[str]:
+        return {str(run_id) for run_id in self.config.get("starred_runs", [])}
+
+    def _history_row_run_id(self, row: int) -> str:
+        item = self.history_table.item(row, 0)
+        run_id = item.data(QtCore.Qt.ItemDataRole.UserRole) if item else ""
+        if not run_id and self.history_table.item(row, 1):
+            run_id = self.history_table.item(row, 1).text()
+        return str(run_id or "")
+
+    def _history_toggle_star(self):
+        rows = sorted({idx.row() for idx in self.history_table.selectedIndexes()})
+        ids = [run_id for run_id in (self._history_row_run_id(row) for row in rows) if run_id]
+        if not ids:
+            return
+        starred = self._starred_run_ids()
+        if all(run_id in starred for run_id in ids):
+            starred.difference_update(ids)
+        else:
+            starred.update(ids)
+        self.config["starred_runs"] = sorted(starred)
+        save_config(self.config)
+        self._load_history()
+        # Keep the same runs selected so the comparison plot does not reset.
+        selection = self.history_table.selectionModel()
+        flags = QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows
+        for row in range(self.history_table.rowCount()):
+            if self._history_row_run_id(row) in ids:
+                selection.select(self.history_table.model().index(row, 0), flags)
+
+    def _history_starred_only_toggled(self, checked: bool):
+        self.config["history_starred_only"] = checked
+        save_config(self.config)
+        self.history_table.clearSelection()
+        self._load_history()
 
     def _history_delete(self):
         selected_rows = sorted(list({idx.row() for idx in self.history_table.selectedIndexes()}))
