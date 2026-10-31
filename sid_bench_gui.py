@@ -465,6 +465,8 @@ class WorkbookStore:
         self._prompt_fn = prompt_fn
         self._lock = threading.RLock()
         self.last_warning = ""
+        self._snapshot: dict[str, list[dict[str, Any]]] = {}
+        self._snapshot_key: tuple | None = None
 
     @property
     def pending_path(self) -> Path:
@@ -700,7 +702,41 @@ class WorkbookStore:
     def _as_cell(value: Any) -> Any:
         return json.dumps(value, sort_keys=True) if isinstance(value, (dict, list)) else value
 
+    def _read_rows(self, sheet_name: str) -> list[dict[str, Any]]:
+        """Rows of Runs/Measurements for History, from a cached read-only parse.
+
+        The full editable load takes ~1 s on the campaign workbook; read-only
+        values are much faster, and the cache is reused until the file's
+        modified time or size changes (or this store saves).
+        """
+        pending = self.pending_path
+        source = pending if pending.exists() and pending.stat().st_size > 0 else self.path
+        stat = source.stat()
+        key = (str(source), stat.st_mtime_ns, stat.st_size)
+        if key != self._snapshot_key:
+            self._snapshot, self._snapshot_key = {}, key
+        if sheet_name not in self._snapshot:
+            # Parse only the sheet asked for: the run list does not need Measurements.
+            from openpyxl import load_workbook
+            headers = RUN_HEADERS if sheet_name == "Runs" else MEAS_HEADERS
+            parsed: list[dict[str, Any]] = []
+            wb = load_workbook(source, read_only=True)
+            try:
+                if sheet_name in wb.sheetnames:
+                    rows = wb[sheet_name].iter_rows(values_only=True)
+                    # Map by header name so an older column order still reads correctly.
+                    index = {str(h): i for i, h in enumerate(next(rows, ())) if h}
+                    for values in rows:
+                        if all(v in (None, "") for v in values):
+                            continue
+                        parsed.append({h: values[index[h]] if index.get(h, len(values)) < len(values) else None for h in headers})
+            finally:
+                wb.close()
+            self._snapshot[sheet_name] = parsed
+        return [dict(row) for row in self._snapshot[sheet_name]]
+
     def _save_atomic(self, workbook) -> bool:
+        self._snapshot_key = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         pending = self.pending_path
         pending.parent.mkdir(parents=True, exist_ok=True)
@@ -975,12 +1011,16 @@ class WorkbookStore:
         if not self.path.exists():
             return []
         with self._lock:
-            wb = self._load()
-            sheet = wb["Runs"]
-            raw_runs = [
-                dict(zip(RUN_HEADERS, (sheet.cell(row, col).value for col in range(1, len(RUN_HEADERS) + 1))))
-                for row in range(2, sheet.max_row + 1)
-            ]
+            try:
+                raw_runs = self._read_rows("Runs")
+            except Exception:
+                # Damaged/odd file: fall back to the full load, which knows how to recover.
+                wb = self._load()
+                sheet = wb["Runs"]
+                raw_runs = [
+                    dict(zip(RUN_HEADERS, (sheet.cell(row, col).value for col in range(1, len(RUN_HEADERS) + 1))))
+                    for row in range(2, sheet.max_row + 1)
+                ]
             status_priority = {
                 "valid": 10,
                 "completed": 9,
@@ -1011,6 +1051,10 @@ class WorkbookStore:
         if not self.path.exists():
             return []
         with self._lock:
+            try:
+                return [row for row in self._read_rows("Measurements") if row.get("RunID") == run_id]
+            except Exception:
+                pass
             wb = self._load()
             sheet = wb["Measurements"]
             results: list[dict[str, Any]] = []
@@ -6554,14 +6598,19 @@ class MainWindow(QtWidgets.QMainWindow):
             for c_idx, (_, val) in enumerate(cols, start=1):
                 self.history_table.setItem(row, c_idx, QtWidgets.QTableWidgetItem(val))
 
-            is_starred = run_id in starred
-            header_item = QtWidgets.QTableWidgetItem(f"★ {row + 1}" if is_starred else str(row + 1))
-            if is_starred:
-                header_item.setForeground(QtGui.QColor("#B45309"))
-                for c_idx in range(self.history_table.columnCount()):
-                    self.history_table.item(row, c_idx).setBackground(QtGui.QColor("#FFF7E0"))
-            self.history_table.setVerticalHeaderItem(row, header_item)
+            self._paint_history_star(row, run_id in starred)
         self._history_selection_changed()
+
+    def _paint_history_star(self, row: int, is_starred: bool):
+        header_item = QtWidgets.QTableWidgetItem(f"★ {row + 1}" if is_starred else str(row + 1))
+        if is_starred:
+            header_item.setForeground(QtGui.QColor("#B45309"))
+        background = QtGui.QBrush(QtGui.QColor("#FFF7E0")) if is_starred else QtGui.QBrush()
+        for c_idx in range(self.history_table.columnCount()):
+            item = self.history_table.item(row, c_idx)
+            if item is not None:
+                item.setBackground(background)
+        self.history_table.setVerticalHeaderItem(row, header_item)
 
     def _starred_run_ids(self) -> set[str]:
         return {str(run_id) for run_id in self.config.get("starred_runs", [])}
@@ -6585,6 +6634,12 @@ class MainWindow(QtWidgets.QMainWindow):
             starred.update(ids)
         self.config["starred_runs"] = sorted(starred)
         save_config(self.config)
+        if not self.history_starred_only.isChecked():
+            # Repaint in place: no workbook read, selection and plot stay as they are.
+            for row in rows:
+                self._paint_history_star(row, self._history_row_run_id(row) in starred)
+            self._history_selection_changed()
+            return
         self._load_history()
         # Keep the same runs selected so the comparison plot does not reset.
         selection = self.history_table.selectionModel()

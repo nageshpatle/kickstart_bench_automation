@@ -4303,3 +4303,25 @@ def test_history_star_toggle_and_starred_only_filter(tmp_path: Path):
     assert window.config["starred_runs"] == []
     assert window.history_table.rowCount() == 0
     window.close()
+
+
+def test_history_reads_are_cached_until_the_workbook_changes(tmp_path: Path):
+    from sid_bench_gui import WorkbookStore
+
+    store = WorkbookStore(tmp_path / "cache_campaign.xlsx")
+    store.create_run(run_record("RUN-CACHE-1"))
+    point = {name: "" for name in MEAS_HEADERS}
+    point.update({"PointID": "P1", "RunID": "RUN-CACHE-1", "Status": "Valid", "DataSource": "Simulation", "RequestedIout_A": 5.0})
+    store.append_measurement(point)
+    assert [p["PointID"] for p in store.get_run_measurements("RUN-CACHE-1")] == ["P1"]
+    key = store._snapshot_key
+
+    # Repeat reads reuse the parsed snapshot.
+    store.get_run_measurements("RUN-CACHE-1")
+    assert store._snapshot_key == key
+
+    # A save invalidates it, so new points and runs appear immediately.
+    store.append_measurement({**point, "PointID": "P2", "RequestedIout_A": 10.0})
+    store.create_run(run_record("RUN-CACHE-2"))
+    assert [p["PointID"] for p in store.get_run_measurements("RUN-CACHE-1")] == ["P1", "P2"]
+    assert {r["RunID"] for r in store.list_runs()} == {"RUN-CACHE-1", "RUN-CACHE-2"}
