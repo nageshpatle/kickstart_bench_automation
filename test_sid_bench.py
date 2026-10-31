@@ -17,6 +17,12 @@ from sid_instruments import InstrumentHub, InstrumentSnapshot, SupplyChannel, Vi
 
 _KEEP_ALIVE: list = []
 
+# Python's cycle collector could finalize leftover Qt wrappers at a random moment in a
+# later test (intermittent access violations on Windows). Leftovers are tiny, so the
+# test process simply skips cyclic GC; reference counting still frees everything else.
+import gc
+gc.disable()
+
 
 @pytest.fixture(autouse=True)
 def clean_qt_state(tmp_path, monkeypatch):
@@ -4292,8 +4298,12 @@ def test_history_star_toggle_and_starred_only_filter(tmp_path: Path):
     window.history_table.selectRow(row_a)
     window._history_toggle_star()
     assert window.config["starred_runs"] == ["RUN-A-00001"]
-    assert window.history_table.verticalHeaderItem(row_a).text().startswith("★")
+    from sid_bench_gui import HIST_COL_STAR
+    row_a = next(r for r in range(window.history_table.rowCount()) if window._history_row_run_id(r) == "RUN-A-00001")
+    assert window.history_table.item(row_a, HIST_COL_STAR).text() == "★"
     assert window.history_star_btn.text() == "☆ Unstar"
+    # The starred run becomes a Run-tab reference choice.
+    assert window.live_ref_combo.findData("RUN-A-00001") >= 0
 
     window.history_starred_only.setChecked(True)
     assert [window._history_row_run_id(r) for r in range(window.history_table.rowCount())] == ["RUN-A-00001"]
@@ -4325,3 +4335,61 @@ def test_history_reads_are_cached_until_the_workbook_changes(tmp_path: Path):
     store.create_run(run_record("RUN-CACHE-2"))
     assert [p["PointID"] for p in store.get_run_measurements("RUN-CACHE-1")] == ["P1", "P2"]
     assert {r["RunID"] for r in store.list_runs()} == {"RUN-CACHE-1", "RUN-CACHE-2"}
+
+
+def test_history_labels_results_delta_and_reference(tmp_path: Path):
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PyQt6 import QtCore, QtWidgets
+    from sid_bench_gui import (
+        MainWindow, WorkbookStore, distinguishing_labels, summarize_run_points,
+        HIST_COL_PEAK, HIST_COL_PEAK_AT, HIST_COL_MAX_I, HIST_COL_PTS, HISTORY_DELTA_METRIC,
+    )
+
+    assert distinguishing_labels([
+        "Test_20260921_2200_48vin_6vdrv_dt28ns_80kHz_d1_49p76_d2_49p55",
+        "Test_20260921_2200_48vin_6vdrv_dt30ns_80kHz_d1_49p76_d2_49p50",
+    ]) == ["dt28ns_d2_49p55", "dt30ns_d2_49p50"]
+    # Same settings on different days: fall back to the date tokens.
+    assert distinguishing_labels(["Test_20260921_48vin", "Test_20260922_48vin"]) == ["20260921", "20260922"]
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([""])
+    store = WorkbookStore(tmp_path / "compare_campaign.xlsx")
+    curves = {"RUN-A-00001": ("Test_48vin_dt28ns", [96.0, 98.0, 97.0]), "RUN-B-00002": ("Test_48vin_dt30ns", [96.5, 98.4, 97.2])}
+    for run_id, (name, effs) in curves.items():
+        record = run_record(run_id)
+        record["ModulationLabel"] = name
+        store.create_run(record)
+        for k, (iout, eff) in enumerate(zip([5.0, 10.0, 20.0], effs)):
+            point = {h: "" for h in MEAS_HEADERS}
+            point.update({"PointID": f"{run_id}-{k}", "RunID": run_id, "Status": "Valid", "DataSource": "Simulation",
+                          "RequestedIout_A": iout, "Iout_A": iout, "EfficiencyConverter_pct": eff})
+            store.append_measurement(point)
+    assert summarize_run_points(store.get_run_measurements("RUN-A-00001"))["peak_eff"] == 98.0
+
+    window = MainWindow()
+    window.store = store
+    window.config["starred_runs"] = ["RUN-A-00001"]
+    window.history_starred_only.setChecked(False)
+    window._load_history()
+    table = window.history_table
+    row_a = next(r for r in range(table.rowCount()) if window._history_row_run_id(r) == "RUN-A-00001")
+    assert (table.item(row_a, HIST_COL_PEAK).text(), table.item(row_a, HIST_COL_PEAK_AT).text()) == ("98.00", "10.0")
+    assert (table.item(row_a, HIST_COL_MAX_I).text(), table.item(row_a, HIST_COL_PTS).text()) == ("20.0", "3")
+
+    # Sorting by peak efficiency puts the better run first.
+    table.sortItems(HIST_COL_PEAK, QtCore.Qt.SortOrder.DescendingOrder)
+    assert window._history_row_run_id(0) == "RUN-B-00002"
+
+    table.selectAll()
+    legend = [label.text for _, label in window.comp_legend.items]
+    assert any("dt28ns" in text for text in legend) and any("dt30ns" in text for text in legend)
+
+    window.comp_metric_combo.setCurrentIndex(HISTORY_DELTA_METRIC)
+    window.comp_baseline_combo.setCurrentIndex(window.comp_baseline_combo.findData("RUN-A-00001"))
+    delta = [item for item in window.comp_plot_widget.listDataItems() if item.name() == "dt30ns"][0]
+    assert [round(y, 3) for y in delta.yData] == [0.5, 0.4, 0.2]
+
+    # Reference run on the Run tab is drawn behind the live curve.
+    window.live_ref_combo.setCurrentIndex(window.live_ref_combo.findData("RUN-A-00001"))
+    assert list(window.live_ref_curve.yData) == [96.0, 98.0, 97.0]
+    window.close()

@@ -223,6 +223,131 @@ MEAS_HEADERS = [
 
 EVENT_HEADERS = ["Timestamp", "RunID", "PointID", "Event", "Detail"]
 
+# History table: logical columns 0-8 are the original ones; results come after.
+HISTORY_COLUMNS = [
+    "ID", "RunID", "Full Test Name", "Status", "Source", "Vin", "Freq (kHz)", "Base Test", "Mode",
+    "★", "Date", "Peak η %", "at A", "η@Imax %", "Imax A", "Pts",
+]
+HIST_COL_RUN_ID, HIST_COL_FULL_NAME, HIST_COL_BASE = 1, 2, 7
+HIST_COL_STAR, HIST_COL_DATE, HIST_COL_PEAK, HIST_COL_PEAK_AT, HIST_COL_ETA_MAX, HIST_COL_MAX_I, HIST_COL_PTS = range(9, 16)
+HISTORY_VISUAL_ORDER = [
+    HIST_COL_STAR, HIST_COL_DATE,
+    HIST_COL_PEAK, HIST_COL_PEAK_AT, HIST_COL_ETA_MAX, HIST_COL_MAX_I, HIST_COL_PTS,
+    HIST_COL_BASE, 8, 5, 6, 3, 4, 0, HIST_COL_RUN_ID, HIST_COL_FULL_NAME,
+]
+HISTORY_COLUMN_TIPS = {
+    HIST_COL_PEAK: "Highest converter efficiency among valid points with Iout > 0",
+    HIST_COL_PEAK_AT: "Output current where the peak efficiency was measured",
+    HIST_COL_ETA_MAX: "Converter efficiency at the highest output current reached",
+    HIST_COL_MAX_I: "Highest output current with a valid point",
+    HIST_COL_PTS: "Number of valid points",
+}
+HISTORY_DELTA_METRIC = 3  # index of "Δ Efficiency vs baseline" in the History metric list
+RUN_COMPARE_COLORS = ["#002676", "#D97706", "#0F766E", "#7C3AED", "#B91C1C", "#0891B2", "#A16207", "#4D7C0F"]
+
+
+class SortableItem(QtWidgets.QTableWidgetItem):
+    """Table item that sorts by an explicit key (numbers numerically, blanks last)."""
+
+    def __init__(self, text: str, key: Any = None):
+        super().__init__(text)
+        self.sort_key = text if key is None else key
+
+    def __lt__(self, other):
+        mine, theirs = self.sort_key, getattr(other, "sort_key", other.text())
+        if isinstance(mine, (int, float)) and isinstance(theirs, (int, float)):
+            return mine < theirs
+        return str(mine) < str(theirs)
+
+
+def summarize_run_points(points: list[dict[str, Any]]) -> dict[str, Any]:
+    """Headline numbers for one run from its valid converter-efficiency points."""
+    pairs = []
+    for point in points:
+        iout, eff = point.get("Iout_A"), point.get("EfficiencyConverter_pct")
+        if point.get("Status") != "Valid" or not isinstance(iout, (int, float)) or not isinstance(eff, (int, float)):
+            continue
+        if math.isfinite(iout) and math.isfinite(eff) and iout > 1e-6:
+            pairs.append((float(iout), float(eff)))
+    if not pairs:
+        return {"points": 0}
+    peak_i, peak_eff = max(pairs, key=lambda p: p[1])
+    max_i, eff_at_max = max(pairs, key=lambda p: p[0])
+    return {"points": len(pairs), "peak_eff": peak_eff, "peak_at": peak_i, "max_i": max_i, "eff_at_max": eff_at_max}
+
+
+def efficiency_curve(points: list[dict[str, Any]], field: str = "EfficiencyConverter_pct") -> tuple[list[float], list[float]]:
+    """Valid (Iout > 0) points sorted by Iout; repeated currents are averaged."""
+    by_current: dict[float, list[float]] = {}
+    for point in points:
+        iout, value = point.get("Iout_A"), point.get(field)
+        if point.get("Status") != "Valid" or not isinstance(iout, (int, float)) or not isinstance(value, (int, float)):
+            continue
+        if math.isfinite(iout) and math.isfinite(value) and iout > 1e-6:
+            by_current.setdefault(round(float(iout), 3), []).append(float(value))
+    xs = sorted(by_current)
+    return xs, [sum(by_current[x]) / len(by_current[x]) for x in xs]
+
+
+def interp_linear(x: float, xs: list[float], ys: list[float]) -> float:
+    """Linear interpolation on sorted xs (x is expected inside the range)."""
+    for i in range(1, len(xs)):
+        if x <= xs[i]:
+            x0, x1, y0, y1 = xs[i - 1], xs[i], ys[i - 1], ys[i]
+            return y0 if x1 == x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return ys[-1]
+
+
+def strip_test_prefix(name: Any) -> str:
+    """Drop the "Test_YYYYMMDD_HHMM_" prefix; the date is shown separately."""
+    return re.sub(r"^Test_\d{8}_\d{4}_", "", str(name or ""))
+
+
+def format_created_local(value: Any) -> tuple[str, str]:
+    """Display text (local time) and sortable key for a stored Created timestamp."""
+    text = str(value or "").strip()
+    try:
+        stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if stamp.tzinfo is not None:
+            stamp = stamp.astimezone()
+        return stamp.strftime("%m-%d %H:%M"), stamp.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return text[:16], text
+
+
+def _name_tokens(name: str) -> list[str]:
+    tokens = [t for t in str(name).split("_") if t]
+    merged: list[str] = []
+    for token in tokens:
+        # Keep "d1_49p76" together so the label says which value changed.
+        if merged and re.fullmatch(r"[A-Za-z]{1,2}\d?", merged[-1]) and token[:1].isdigit():
+            merged[-1] = f"{merged[-1]}_{token}"
+        else:
+            merged.append(token)
+    return merged
+
+
+def distinguishing_labels(names: list[str]) -> list[str]:
+    """Short legend labels: the name parts that differ between the compared runs.
+
+    Leading "Test" and pure date/time tokens are ignored unless nothing else differs.
+    Returns "" for a run whose name has nothing that sets it apart.
+    """
+    token_lists = [_name_tokens(name) for name in names]
+    common = set.intersection(*(set(tokens) for tokens in token_lists)) if token_lists else set()
+
+    def label(tokens: list[str], skip_dates: bool) -> str:
+        parts = [
+            t for t in tokens
+            if t not in common and t != "Test" and not (skip_dates and re.fullmatch(r"\d{4}|\d{8}", t))
+        ]
+        return "_".join(parts)
+
+    labels = [label(tokens, True) for tokens in token_lists]
+    if len(set(labels)) < len(labels):
+        labels = [label(tokens, False) for tokens in token_lists]
+    return labels
+
 
 def deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
     result = json.loads(json.dumps(base))
@@ -1062,6 +1187,20 @@ class WorkbookStore:
                 if sheet.cell(row, MEAS_HEADERS.index("RunID") + 1).value == run_id:
                     results.append(dict(zip(MEAS_HEADERS, (sheet.cell(row, col).value for col in range(1, len(MEAS_HEADERS) + 1)))))
             return results
+
+    def run_summaries(self) -> dict[str, dict[str, Any]]:
+        """Headline results per RunID (see summarize_run_points); {} if unreadable."""
+        if not self.path.exists():
+            return {}
+        with self._lock:
+            try:
+                rows = self._read_rows("Measurements")
+            except Exception:
+                return {}
+        by_run: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_run.setdefault(str(row.get("RunID") or ""), []).append(row)
+        return {run_id: summarize_run_points(points) for run_id, points in by_run.items()}
 
     def set_run_status(self, run_id: str, status: str) -> None:
         if status not in {"Valid", "Invalid", "Superseded", "Aborted"}:
@@ -4534,6 +4673,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.reset_view_btn.clicked.connect(self._reset_live_plot_view)
         p_top.addWidget(self.reset_view_btn)
 
+        p_top.addSpacing(12)
+        p_top.addWidget(QtWidgets.QLabel("Reference:"))
+        self.live_ref_combo = QtWidgets.QComboBox()
+        self.live_ref_combo.setMinimumWidth(240)
+        self.live_ref_combo.setMaximumWidth(360)
+        self.live_ref_combo.setToolTip("Show a starred run faintly behind the live curve for comparison. Star runs in History.")
+        self.live_ref_combo.currentIndexChanged.connect(self._live_reference_changed)
+        p_top.addWidget(self.live_ref_combo)
+        self._live_ref_rows: list[dict[str, Any]] = []
+
         self.sim_watermark = QtWidgets.QLabel("")  # Internal reference maintained
         p_top.addStretch()
 
@@ -4558,6 +4707,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.live_aux_curve = plot_metric_series(
             self.live_plot_widget, [], [], PLOT_AUX_TEAL, name="Paux", symbol="o", symbol_size=6
         )
+        self.live_ref_curve = self.live_plot_widget.plot(
+            [], [], pen=make_smooth_pen(QtGui.QColor(148, 163, 184, 170), width=3.0), name="Reference"
+        )
+        self.live_ref_curve.setZValue(-10)  # behind the live curves
 
         # Centered Watermark Overlay on Plot Canvas (Translucent Orange)
         self.plot_watermark_lbl = QtWidgets.QLabel("DEMO DATA", self.live_plot_widget)
@@ -4804,6 +4957,16 @@ class MainWindow(QtWidgets.QMainWindow):
             if index == 0:
                 positive_efficiencies.extend(float(y) for x, y in pairs if float(x) > 1e-6)
 
+        # Faint reference run (a starred run picked next to Reset View), first series only.
+        ref_x, ref_y = efficiency_curve(getattr(self, "_live_ref_rows", []), series_specs[0][0])
+        self.live_ref_curve.setData(ref_x, ref_y)
+        if ref_x:
+            self.live_legend.addItem(self.live_ref_curve, f"Reference · {series_specs[0][1]}")
+            xs.extend(ref_x)
+            ys.extend(ref_y)
+            if index == 0:
+                positive_efficiencies.extend(ref_y)
+
         self.live_legend.setVisible(True)
         if index == 0:
             y_min, y_max = efficiency_axis_bounds(positive_efficiencies)
@@ -4845,11 +5008,25 @@ class MainWindow(QtWidgets.QMainWindow):
         l_layout.setContentsMargins(10, 10, 10, 10)
         l_layout.setSpacing(8)
 
-        self.history_table = QtWidgets.QTableWidget(0, 9)
-        self.history_table.setHorizontalHeaderLabels(["Run Short ID", "RunID", "Full Test Name", "Status", "Source", "Vin", "Freq (kHz)", "Base Test", "Mode"])
-        self.history_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.history_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        self.history_table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        # Logical columns 0-8 keep their historical meaning (other code reads them by
+        # index); 9+ are added on the right and the header reorders them visually.
+        self.history_table = QtWidgets.QTableWidget(0, len(HISTORY_COLUMNS))
+        self.history_table.setHorizontalHeaderLabels(HISTORY_COLUMNS)
+        header = self.history_table.horizontalHeader()
+        header.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(HIST_COL_BASE, QtWidgets.QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(False)
+        for column in (HIST_COL_RUN_ID, HIST_COL_FULL_NAME):
+            self.history_table.setColumnHidden(column, True)
+        for visual, logical in enumerate(HISTORY_VISUAL_ORDER):
+            header.moveSection(header.visualIndex(logical), visual)
+        self.history_table.setColumnWidth(HIST_COL_BASE, 300)
+        self.history_table.setTextElideMode(QtCore.Qt.TextElideMode.ElideMiddle)
+        self.history_table.setWordWrap(False)
+        for column, tip in HISTORY_COLUMN_TIPS.items():
+            self.history_table.horizontalHeaderItem(column).setToolTip(tip)
+        self.history_table.setSortingEnabled(True)
+        header.setSortIndicator(HIST_COL_DATE, QtCore.Qt.SortOrder.DescendingOrder)
         self.history_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.history_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.history_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -4903,9 +5080,20 @@ class MainWindow(QtWidgets.QMainWindow):
             "Efficiency (%)",
             "Loss (W)",
             "Power (W)",
+            "Δ Efficiency vs baseline",
         ])
+        self.comp_metric_combo.setMinimumWidth(190)
         self.comp_metric_combo.currentIndexChanged.connect(lambda: self._history_selection_changed())
         top_sel.addWidget(self.comp_metric_combo)
+        self.comp_baseline_lbl = QtWidgets.QLabel("<b>Baseline:</b>")
+        self.comp_baseline_combo = QtWidgets.QComboBox()
+        self.comp_baseline_combo.setMinimumWidth(160)
+        self.comp_baseline_combo.setToolTip("Selected run that the others are compared against")
+        self.comp_baseline_combo.currentIndexChanged.connect(lambda: self._history_selection_changed())
+        self.comp_baseline_lbl.setVisible(False)
+        self.comp_baseline_combo.setVisible(False)
+        top_sel.addWidget(self.comp_baseline_lbl)
+        top_sel.addWidget(self.comp_baseline_combo)
         top_sel.addStretch()
         r_layout.addLayout(top_sel)
 
@@ -4939,7 +5127,40 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 self.history_del_btn.setText("Delete Permanently...")
 
+        delta_mode = self.comp_metric_combo.currentIndex() == HISTORY_DELTA_METRIC
         if not selected_rows:
+            self._set_baseline_choices([], delta_mode)
+            return
+
+        # One entry per selected run, in table order, with a label that says what differs.
+        runs = []
+        for row in selected_rows:
+            run_id = self._history_row_run_id(row)
+            if not run_id:
+                continue
+            base_item = self.history_table.item(row, HIST_COL_BASE)
+            date_item = self.history_table.item(row, HIST_COL_DATE)
+            mode_item = self.history_table.item(row, 8)
+            runs.append({
+                "row": row,
+                "run_id": run_id,
+                "name": base_item.text() if base_item else run_id,
+                "date": date_item.text() if date_item else "",
+                "mode": mode_item.text() if mode_item else "",
+            })
+        labels = distinguishing_labels([run["name"] for run in runs])
+        for run, label in zip(runs, labels):
+            run["label"] = label or f"{run['mode']} {run['date']}".strip()
+        counts: dict[str, int] = {}
+        for run in runs:
+            counts[run["label"]] = counts.get(run["label"], 0) + 1
+        for run in runs:
+            if counts[run["label"]] > 1:
+                run["label"] = f"{run['label']} ({run['run_id'].split('-')[-1]})"
+        self._set_baseline_choices(runs, delta_mode)
+
+        if delta_mode:
+            self._plot_history_delta(runs)
             return
 
         metric_index = self.comp_metric_combo.currentIndex()
@@ -4964,24 +5185,13 @@ class MainWindow(QtWidgets.QMainWindow):
         all_xs: list[float] = []
         all_ys: list[float] = []
 
-        for i, row in enumerate(selected_rows):
-            short_id = self.history_table.item(row, 0).text() if self.history_table.item(row, 0) else ""
-            run_id = self.history_table.item(row, 0).data(QtCore.Qt.ItemDataRole.UserRole)
-            if not run_id and self.history_table.item(row, 1):
-                run_id = self.history_table.item(row, 1).text()
-            if not run_id:
-                continue
-            meas = self._store_for_history_row(row).get_run_measurements(run_id)
+        for i, run in enumerate(runs):
+            meas = self._store_for_history_row(run["row"]).get_run_measurements(run["run_id"])
             if not meas:
                 continue
-            vin = self.history_table.item(row, 5).text() if self.history_table.item(row, 5) else ""
-            freq = self.history_table.item(row, 6).text() if self.history_table.item(row, 6) else ""
-            mod = self.history_table.item(row, 7).text() if self.history_table.item(row, 7) else ""
-            label_name = f"{vin} V, {freq}, {mod} ({short_id or run_id.split('-')[-1]})"
-
             valid_meas = [r for r in meas if r.get("Status") == "Valid"]
             run_markers = ["o", "s", "t", "d", "+", "x", "star"]
-            marker = "o" if len(selected_rows) == 1 else run_markers[i % len(run_markers)]
+            marker = "o" if len(runs) == 1 else run_markers[i % len(run_markers)]
             for field, series_name, base_color in series_specs:
                 pairs = [
                     (r.get("Iout_A"), r.get(field)) for r in valid_meas
@@ -5000,7 +5210,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     all_ys.extend(y for x, y in zip(xs, ys) if x > 1e-6)
                 else:
                     all_ys.extend(ys)
-                legend_name = series_name if len(selected_rows) == 1 else f"{series_name} · {short_id or run_id.split('-')[-1]}"
+                legend_name = series_name if len(runs) == 1 else f"{series_name} · {run['label']}"
                 plot_metric_series(
                     self.comp_plot_widget,
                     xs,
@@ -5018,6 +5228,61 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.comp_plot_widget.setYRange(y_min, y_max, padding=0.02)
             else:
                 self.comp_plot_widget.setYRange(min([0.0] + all_ys), max([1.0] + all_ys) * 1.1, padding=0.02)
+
+    def _set_baseline_choices(self, runs: list[dict[str, Any]], visible: bool):
+        """Fill the baseline picker with the selected runs, keeping the current pick if still selected."""
+        combo = self.comp_baseline_combo
+        current = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        for run in runs:
+            combo.addItem(run["label"], run["run_id"])
+        index = combo.findData(current)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
+        combo.setVisible(visible)
+        self.comp_baseline_lbl.setVisible(visible)
+
+    def _plot_history_delta(self, runs: list[dict[str, Any]]):
+        """Converter efficiency of each run minus the baseline's, in percentage points."""
+        self.comp_plot_widget.setLabel("left", "Δ Converter η vs baseline (pt)")
+        self.comp_plot_widget.getAxis("left").enableAutoSIPrefix(False)  # no "x0.001" on small deltas
+        curves: dict[str, tuple[list[float], list[float]]] = {}
+        for run in runs:
+            meas = self._store_for_history_row(run["row"]).get_run_measurements(run["run_id"])
+            curves[run["run_id"]] = efficiency_curve(meas)
+        baseline_id = self.comp_baseline_combo.currentData()
+        base_x, base_y = curves.get(baseline_id, ([], []))
+        if len(base_x) < 2:
+            self.statusBar().showMessage("Baseline run needs at least two valid points with Iout > 0.", 6000)
+            return
+        all_xs: list[float] = list(base_x)
+        all_ys: list[float] = [0.0]
+        zero = self.comp_plot_widget.plot(base_x, [0.0] * len(base_x), pen=make_smooth_pen(QtGui.QColor("#64748B"), width=1.6))
+        base_label = next((run["label"] for run in runs if run["run_id"] == baseline_id), "")
+        self.comp_legend.addItem(zero, f"Baseline · {base_label}")
+        color_index = 0
+        for run in runs:
+            if run["run_id"] == baseline_id:
+                continue
+            xs, ys = curves[run["run_id"]]
+            # Only where the baseline was measured: no extrapolation.
+            inside = [(x, y) for x, y in zip(xs, ys) if base_x[0] <= x <= base_x[-1]]
+            if not inside:
+                continue
+            dx = [x for x, _ in inside]
+            dy = [y - interp_linear(x, base_x, base_y) for x, y in inside]
+            all_xs.extend(dx)
+            all_ys.extend(dy)
+            plot_metric_series(
+                self.comp_plot_widget, dx, dy,
+                color=QtGui.QColor(RUN_COMPARE_COLORS[(color_index + 1) % len(RUN_COMPARE_COLORS)]),
+                name=run["label"], symbol="o", symbol_size=6,
+            )
+            color_index += 1
+        self.comp_plot_widget.setXRange(0.0, max(max(all_xs), 1.0), padding=0.04)
+        span = max(0.1, max(abs(v) for v in all_ys))
+        self.comp_plot_widget.setYRange(-span * 1.15, span * 1.15, padding=0.02)
 
     def _copy_run_clipboard(self):
         selected_rows = sorted(list({idx.row() for idx in self.history_table.selectedIndexes()}))
@@ -6559,6 +6824,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 stores.append(self.simulation_store)
             runs = []
             seen_ids = set()
+            summaries: dict[str, dict[str, Any]] = {}
+            self._history_runs_by_id = {}
             for s in stores:
                 if s is None: continue
                 try:
@@ -6567,15 +6834,20 @@ class MainWindow(QtWidgets.QMainWindow):
                         if rid and rid not in seen_ids:
                             seen_ids.add(rid)
                             runs.append(r)
+                            self._history_runs_by_id[str(rid)] = (r, s)
+                    summaries.update({k: v for k, v in s.run_summaries().items() if k not in summaries})
                 except Exception:
                     pass
             runs.sort(key=lambda item: str(item.get("Created") or ""))
         except Exception as exc:
             self.statusBar().showMessage(str(exc))
             return
+        self._refresh_reference_choices()
         starred = self._starred_run_ids()
         if self.history_starred_only.isChecked():
             runs = [run for run in runs if str(run.get("RunID", "")) in starred]
+        # Sorting must be off while filling, or rows move under the loop.
+        self.history_table.setSortingEnabled(False)
         self.history_table.setRowCount(len(runs))
         for row, run in enumerate(reversed(runs)):
             run_id = str(run.get("RunID", ""))
@@ -6585,32 +6857,100 @@ class MainWindow(QtWidgets.QMainWindow):
             item_short.setFont(QtGui.QFont("Consolas", 9, QtGui.QFont.Weight.Bold))
             self.history_table.setItem(row, 0, item_short)
 
+            vin = run.get("VinTarget_V")
+            freq = run.get("Frequency_Hz")
             cols = (
-                ("RunID", run_id),
-                ("CampaignName", str(run.get("CampaignName", ""))),
-                ("Status", str(run.get("Status", ""))),
-                ("DataSource", str(run.get("DataSource", ""))),
-                ("VinTarget_V", str(run.get("VinTarget_V", ""))),
-                ("Frequency_Hz", format_frequency_khz(run.get("Frequency_Hz"))),
-                ("ModulationLabel", str(run.get("ModulationLabel", ""))),
-                ("Mode", str(run.get("Mode", ""))),
+                (run_id, None),
+                (str(run.get("CampaignName", "")), None),
+                (str(run.get("Status", "")), None),
+                (str(run.get("DataSource", "")), None),
+                (str(vin if vin is not None else ""), vin if isinstance(vin, (int, float)) else -1.0),
+                (format_frequency_khz(freq), freq if isinstance(freq, (int, float)) else -1.0),
+                # The Date column already shows when; drop the "Test_YYYYMMDD_HHMM_" prefix.
+                (strip_test_prefix(run.get("ModulationLabel")), None),
+                (str(run.get("Mode", "")), None),
             )
-            for c_idx, (_, val) in enumerate(cols, start=1):
-                self.history_table.setItem(row, c_idx, QtWidgets.QTableWidgetItem(val))
+            for c_idx, (val, key) in enumerate(cols, start=1):
+                self.history_table.setItem(row, c_idx, SortableItem(val, key))
+            base_item = self.history_table.item(row, HIST_COL_BASE)
+            base_item.setToolTip(f"{run.get('ModulationLabel', '')}\n{run.get('CampaignName', '')}\nRunID: {run_id}")
+
+            date_text, date_key = format_created_local(run.get("Created"))
+            self.history_table.setItem(row, HIST_COL_DATE, SortableItem(date_text, date_key))
+            summary = summaries.get(run_id, {"points": 0})
+            for column, field, fmt in (
+                (HIST_COL_PEAK, "peak_eff", "{:.2f}"),
+                (HIST_COL_PEAK_AT, "peak_at", "{:.1f}"),
+                (HIST_COL_ETA_MAX, "eff_at_max", "{:.2f}"),
+                (HIST_COL_MAX_I, "max_i", "{:.1f}"),
+            ):
+                value = summary.get(field)
+                item = SortableItem(fmt.format(value) if value is not None else "", value if value is not None else -1.0)
+                item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+                self.history_table.setItem(row, column, item)
+            pts_item = SortableItem(str(summary.get("points", 0)), summary.get("points", 0))
+            pts_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            self.history_table.setItem(row, HIST_COL_PTS, pts_item)
+            peak_item = self.history_table.item(row, HIST_COL_PEAK)
+            bold = peak_item.font()
+            bold.setBold(True)
+            peak_item.setFont(bold)
 
             self._paint_history_star(row, run_id in starred)
+        self.history_table.setSortingEnabled(True)
         self._history_selection_changed()
 
     def _paint_history_star(self, row: int, is_starred: bool):
-        header_item = QtWidgets.QTableWidgetItem(f"★ {row + 1}" if is_starred else str(row + 1))
-        if is_starred:
-            header_item.setForeground(QtGui.QColor("#B45309"))
+        star_item = SortableItem("★" if is_starred else "", 1 if is_starred else 0)
+        star_item.setForeground(QtGui.QColor("#B45309"))
+        star_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.history_table.setItem(row, HIST_COL_STAR, star_item)
         background = QtGui.QBrush(QtGui.QColor("#FFF7E0")) if is_starred else QtGui.QBrush()
         for c_idx in range(self.history_table.columnCount()):
             item = self.history_table.item(row, c_idx)
             if item is not None:
                 item.setBackground(background)
-        self.history_table.setVerticalHeaderItem(row, header_item)
+
+    def _refresh_reference_choices(self):
+        """Reference picker on the Run tab: starred runs, newest first."""
+        if not hasattr(self, "live_ref_combo"):
+            return
+        runs_by_id = getattr(self, "_history_runs_by_id", {})
+        starred = [
+            run for run_id, (run, _) in runs_by_id.items() if run_id in self._starred_run_ids()
+        ]
+        starred.sort(key=lambda run: str(run.get("Created") or ""), reverse=True)
+        labels = distinguishing_labels([strip_test_prefix(run.get("ModulationLabel") or run.get("CampaignName")) for run in starred])
+        wanted = self.live_ref_combo.currentData() or self.config.get("run_reference_run")
+        combo = self.live_ref_combo
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("None" if starred else "None (star runs in History)", None)
+        for run, label in zip(starred, labels):
+            date_text, _ = format_created_local(run.get("Created"))
+            combo.addItem(f"{date_text} · {label or run.get('Mode', '')}", str(run.get("RunID")))
+            combo.setItemData(combo.count() - 1, str(run.get("CampaignName") or run.get("RunID")), QtCore.Qt.ItemDataRole.ToolTipRole)
+        index = combo.findData(wanted) if wanted else 0
+        combo.setCurrentIndex(max(index, 0))
+        combo.blockSignals(False)
+        if (combo.currentData() or None) != (getattr(self, "_live_ref_id", None) or None):
+            self._live_reference_changed()
+
+    def _live_reference_changed(self, *_):
+        run_id = self.live_ref_combo.currentData()
+        self._live_ref_id = run_id
+        self._live_ref_rows = []
+        if run_id:
+            entry = getattr(self, "_history_runs_by_id", {}).get(run_id)
+            if entry is not None:
+                try:
+                    self._live_ref_rows = entry[1].get_run_measurements(run_id)
+                except Exception as exc:
+                    self.statusBar().showMessage(f"Reference run could not be read: {exc}", 6000)
+        if self.config.get("run_reference_run") != run_id:
+            self.config["run_reference_run"] = run_id
+            save_config(self.config)
+        self._switch_live_plot(self.live_metric_combo.currentIndex())
 
     def _starred_run_ids(self) -> set[str]:
         return {str(run_id) for run_id in self.config.get("starred_runs", [])}
@@ -6634,10 +6974,14 @@ class MainWindow(QtWidgets.QMainWindow):
             starred.update(ids)
         self.config["starred_runs"] = sorted(starred)
         save_config(self.config)
+        self._refresh_reference_choices()
         if not self.history_starred_only.isChecked():
             # Repaint in place: no workbook read, selection and plot stay as they are.
+            # Sorting is paused so a sort on the star column cannot move rows mid-loop.
+            self.history_table.setSortingEnabled(False)
             for row in rows:
                 self._paint_history_star(row, self._history_row_run_id(row) in starred)
+            self.history_table.setSortingEnabled(True)
             self._history_selection_changed()
             return
         self._load_history()
