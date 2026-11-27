@@ -2999,8 +2999,13 @@ class SweepWorker(QtCore.QThread):
                 raise RuntimeError(f"RunID already exists: {run_id}")
             for required in ("pa", "load"):
                 self.hub.instruments[required].connect(persistent=True)
-            if self.settings["psu_required"]:
+            # Hold the supply for the whole sweep; released in the finally block so FPGA Studio
+            # can read the gate-driver rails directly between runs.
+            try:
                 self.hub.instruments["psu"].connect(persistent=True)
+            except Exception:
+                if self.settings["psu_required"]:
+                    raise
             self.settings["run_record"]["InstrumentIdentities"] = {
                 key: getattr(inst, "identity", "") for key, inst in self.hub.instruments.items()
             }
@@ -3162,6 +3167,10 @@ class SweepWorker(QtCore.QThread):
         finally:
             try:
                 load.safe_off()
+            except Exception:
+                pass
+            try:
+                self.hub.instruments["psu"].release()
             except Exception:
                 pass
             try:
@@ -5832,8 +5841,30 @@ class MainWindow(QtWidgets.QMainWindow):
         self._manual_run_id = new_run_id(self._manual_run_label)
         self._manual_store = self._store_for_source("Simulation" if self.simulation.isChecked() else "Hardware")
         self._clear_live_run_view()
+        self._set_supply_held(True)
+
+    def _set_supply_held(self, held: bool):
+        """Hold the supply for a Set/Step Current session, or give it back so FPGA Studio can read it."""
+        self._supply_hold_wanted = held
+        if not hasattr(self, "_supply_hold_lock"):
+            self._supply_hold_lock = threading.Lock()
+        psu = self.hub.instruments["psu"]
+
+        def apply_latest():
+            # Tasks may run out of order (release then hold on a new Set Current point); each one
+            # applies the newest wish, so the last request wins.
+            with self._supply_hold_lock:
+                if self._supply_hold_wanted:
+                    psu.connect(persistent=True)
+                else:
+                    psu.release()
+
+        # Failures are nonfatal: reads reopen the supply on demand.
+        QtCore.QThreadPool.globalInstance().start(FunctionTask(apply_latest))
 
     def _finalize_manual_session(self, reason: str = "Manual run closed", status_override: str | None = None):
+        if self._manual_run_id:
+            self._set_supply_held(False)
         run_id = self._manual_run_id
         if run_id and self._manual_run_created and self._manual_store is not None:
             final_label = self._manual_label(self._manual_mode_name, self._manual_target_amps)

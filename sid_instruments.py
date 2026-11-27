@@ -41,6 +41,30 @@ IDENTITY_TOKENS = {
 
 _DLL_DIRECTORY_HANDLES: list[Any] = []
 
+# Latest E36312A reading, shared with Kickstart FPGA Studio. While this app holds the supply, Studio
+# cannot open it (VI_ERROR_NCIC) and uses this file to decide whether live timing pushes are safe.
+GATE_SUPPLY_STATE_FILE = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "KickstartBench" / "gate_supply.json"
+
+
+def publish_gate_supply_state(address: str, identity: str, values: dict[str, Any]) -> None:
+    """Write the latest E36312A channel readings for other local apps. Never raises."""
+    channels: dict[str, dict[str, Any]] = {}
+    for key, value in values.items():
+        match = re.fullmatch(r"ch(\d)_(voltage|current|enabled)", key)
+        if match:
+            channels.setdefault(match.group(1), {})[match.group(2)] = value
+    if not channels:
+        return
+    record = {"schema": 1, "time_unix": time.time(), "address": address,
+              "identity": identity, "channels": channels}
+    try:
+        GATE_SUPPLY_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = GATE_SUPPLY_STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record, indent=1), encoding="utf-8")
+        os.replace(tmp, GATE_SUPPLY_STATE_FILE)
+    except OSError:
+        pass
+
 
 def prepare_visa_runtime() -> None:
     """Make Keysight VISA dependency DLLs visible before importing PyVISA."""
@@ -474,6 +498,7 @@ class E36312A(VisaInstrument):
                     result[f"ch{ch}_enabled"] = outp in {"1", "ON"}
                 except Exception:
                     pass
+        publish_gate_supply_state(self.address, self.identity, result)
         return InstrumentSnapshot("psu", result)
 
     def configure_channel(

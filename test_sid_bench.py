@@ -32,6 +32,9 @@ def clean_qt_state(tmp_path, monkeypatch):
     # (e.g. 54 V) trips the Vin safety popup against the 48 V simulator.
     import sid_bench_gui
     monkeypatch.setattr(sid_bench_gui, "CONFIG_PATH", tmp_path / "bench_config.json")
+    # Nor publish fake gate-supply readings that FPGA Studio would trust.
+    import sid_instruments
+    monkeypatch.setattr(sid_instruments, "GATE_SUPPLY_STATE_FILE", tmp_path / "gate_supply.json")
     yield
     try:
         from PyQt6 import QtCore, QtWidgets
@@ -344,6 +347,50 @@ def test_scope_failure_is_nonfatal_and_measurement_is_saved(tmp_path: Path):
     assert "scope capture failure" in row["ScopeCaptureError"].lower()
 
 
+def test_sweep_holds_supply_during_run_and_releases_after(tmp_path: Path):
+    # FPGA Studio can only read the gate-driver supply when this app is not holding it.
+    hub = InstrumentHub(True)
+    psu = hub.instruments["psu"]
+    held_during_reads = []
+    original_read = psu.read_snapshot
+
+    def recording_read(**kwargs):
+        held_during_reads.append(psu.connected and psu._persistent)
+        return original_read(**kwargs)
+
+    psu.read_snapshot = recording_read
+    store = WorkbookStore(tmp_path / "hold.xlsx")
+    settings = {"run_id": "HOLD", "run_record": run_record("HOLD"), "points": [10.0], "capture_points": set(), "mode": "Continuous", "settle": 0.0, "dwell": 0.1, "sample_window": 0.0, "sample_count": 1, "cooldown": 0.0, "working_cap": 70.0, "vin_target": 48.0, "modulation": "test-custom-profile", "frequency": 100000.0, "dimensions": (24.0, 16.0, 3.4), "supply_channels": [SupplyChannel(3, "gate", True, True, True)], "psu_required": False, "data_source": "Simulation", "duplicate_action": "keep"}
+    SweepWorker(hub, store, settings).run()
+    assert held_during_reads and all(held_during_reads)
+    assert not psu.connected
+
+
+def test_manual_session_supply_hold_last_request_wins():
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PyQt6 import QtCore, QtWidgets
+    from sid_bench_gui import MainWindow
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([""])
+    window = MainWindow()
+
+    class FakePsu:   # never touch the real supply from a test
+        connected = False
+        def connect(self, persistent=True): self.connected = True
+        def release(self): self.connected = False
+
+    psu = window.hub.instruments["psu"] = FakePsu()
+    pool = QtCore.QThreadPool.globalInstance()
+    window._set_supply_held(False)   # Set Current closes the previous point's session...
+    window._set_supply_held(True)    # ...and opens the next one
+    pool.waitForDone(5000)
+    assert psu.connected
+    window._set_supply_held(True)
+    window._set_supply_held(False)   # ZERO / OFF
+    pool.waitForDone(5000)
+    assert not psu.connected
+    window.close()
+
+
 def test_pause_is_dropped_and_two_run_controls_used():
     import os
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -428,6 +475,12 @@ def test_e36312a_scpi_queries_use_channel_list_syntax():
     assert any("OUTPut? (@1)" in q or "OUTP? (@1)" in q for q in sess.queries)
     assert snap.values["ch1_voltage"] == 6.002
     assert snap.values["ch3_enabled"] is True
+
+    import json, sid_instruments
+    shared = json.loads(sid_instruments.GATE_SUPPLY_STATE_FILE.read_text(encoding="utf-8"))
+    assert shared["address"] == "USB::PSU"
+    assert set(shared["channels"]) == {"1", "3"}
+    assert shared["channels"]["3"] == {"voltage": 6.002, "current": 0.15, "enabled": True}
 
 
 def test_sim_psu_reports_channel_enabled_states():
