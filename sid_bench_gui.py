@@ -47,6 +47,7 @@ from sid_instruments import (
     InstrumentError,
     InstrumentHub,
     InstrumentSnapshot,
+    KNOWN_SCOPE_SERIALS,
     RequiredInstrumentError,
     SupplyChannel,
     utc_now,
@@ -2614,11 +2615,17 @@ class ScopeCard(QtWidgets.QGroupBox):
 
     def _mark_discovered(self, identity: str = ""):
         self.released = False
+        parts = [p.strip() for p in identity.split(",")]
+        serial = parts[2] if len(parts) > 2 else ""
+        self.setTitle(f"MSOX4024A Scope · {serial}" if serial else "MSOX4024A Scope")
         self._set_badge("blue", "Discovered", f"Found over VISA · {identity}" if identity else "Found over VISA")
 
     def _mark_not_found(self, detail: str = ""):
         self.released = False
-        self._set_badge("amber", "Not Found", detail or "MSOX4024A oscilloscope not detected during VISA scan")
+        self.setTitle("MSOX4024A Scope")
+        hint = (f"Check the scope's USB cable and power, then Check / Refresh Entire Bench. "
+                f"Known scopes: {', '.join(KNOWN_SCOPE_SERIALS)}; any MSO-X 4024A that answers is used.")
+        self._set_badge("amber", "Not Found", f"{detail or 'MSOX4024A oscilloscope not detected during VISA scan'}. {hint}")
 
     def _mark_released(self):
         self.released = True

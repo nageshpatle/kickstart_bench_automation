@@ -39,6 +39,10 @@ IDENTITY_TOKENS = {
     "scope": ("MSOX4024", "MSO-X 4024A"),
 }
 
+# The lab's MSO-X 4024A scopes (same model, different serials); usually only one is connected.
+# Discovery tries the last-used address first, then these, then every other VISA resource.
+KNOWN_SCOPE_SERIALS = ("MY58250828", "MY61500124")
+
 _DLL_DIRECTORY_HANDLES: list[Any] = []
 
 # Latest E36312A reading, shared with Kickstart FPGA Studio. While this app holds the supply, Studio
@@ -159,10 +163,26 @@ class VisaManager:
     def list_resources(self) -> tuple[str, ...]:
         return tuple(self.open().list_resources())
 
-    def discover(self) -> dict[str, dict[str, str]]:
+    def discover(self, preferred: tuple[str, ...] = ()) -> dict[str, dict[str, str]]:
+        """Query every VISA resource; the first instrument that answers for a kind wins.
+
+        Order: `preferred` addresses (last used), then known scope serials, then the rest, so a
+        known instrument is picked first but anything else that answers is still found.
+        """
         found: dict[str, dict[str, str]] = {}
         self.discovery_errors = {}
-        for address in self.list_resources():
+        preferred_upper = [p.upper() for p in preferred if p]
+
+        def rank(address: str) -> tuple[int, int]:
+            upper = address.upper()
+            if upper in preferred_upper:
+                return (0, preferred_upper.index(upper))
+            for i, serial in enumerate(KNOWN_SCOPE_SERIALS):
+                if serial in upper:
+                    return (1, i)
+            return (2, 0)
+
+        for address in sorted(self.list_resources(), key=rank):
             if address.endswith("000000000001::0::INSTR") or "000000000001" in address:
                 continue
             session = None
@@ -172,7 +192,7 @@ class VisaManager:
                 identity = str(session.query("*IDN?")).strip()
                 upper = identity.upper()
                 for kind, tokens in IDENTITY_TOKENS.items():
-                    if any(token in upper for token in tokens):
+                    if kind not in found and any(token in upper for token in tokens):
                         found[kind] = {"address": address, "identity": identity}
             except Exception as exc:
                 self.discovery_errors[address] = str(exc)
@@ -799,7 +819,8 @@ class InstrumentHub:
         if self.simulation:
             return {kind: {"address": "SIM", "identity": inst.identity} for kind, inst in self.instruments.items()}
         assert self.manager is not None
-        found = self.manager.discover()
+        last_used = tuple(inst.address for inst in self.instruments.values() if inst.address)
+        found = self.manager.discover(preferred=last_used)
         for kind, item in found.items():
             self.instruments[kind].address = item["address"]
         return found

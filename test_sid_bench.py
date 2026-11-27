@@ -4446,3 +4446,59 @@ def test_history_labels_results_delta_and_reference(tmp_path: Path):
     window.live_ref_combo.setCurrentIndex(window.live_ref_combo.findData("RUN-A-00001"))
     assert list(window.live_ref_curve.yData) == [96.0, 98.0, 97.0]
     window.close()
+
+
+# --- Scope discovery: two MSO-X 4024A scopes, usually only one connected (2026-11-27) ---
+
+class _FakeSession:
+    def __init__(self, identity):
+        self.identity = identity
+        self.timeout = 0
+
+    def query(self, _cmd):
+        if self.identity is None:
+            raise RuntimeError("VI_ERROR_NCIC: not connected")
+        return self.identity
+
+    def close(self):
+        pass
+
+
+class _FakeRM:
+    def __init__(self, table):
+        self.table = table
+
+    def list_resources(self):
+        return tuple(self.table)
+
+    def open_resource(self, address):
+        return _FakeSession(self.table[address])
+
+
+def _manager(table):
+    from sid_instruments import VisaManager
+    manager = VisaManager()
+    manager._rm = _FakeRM(table)
+    return manager
+
+
+OLD = "USB0::0x0957::0x17B6::MY58250828::0::INSTR"
+NEW = "USB0::0x0957::0x17B6::MY61500124::0::INSTR"
+OTHER = "USB0::0x0957::0x17B6::MY99999999::0::INSTR"
+
+
+def test_scope_discovery_skips_silent_known_scope():
+    found = _manager({OLD: None, NEW: "AGILENT TECHNOLOGIES,MSO-X 4024A,MY61500124,07.50"}).discover()
+    assert found["scope"]["address"] == NEW
+
+
+def test_scope_discovery_prefers_last_used_when_both_answer():
+    table = {OLD: "AGILENT TECHNOLOGIES,MSO-X 4024A,MY58250828,07.50",
+             NEW: "AGILENT TECHNOLOGIES,MSO-X 4024A,MY61500124,07.50"}
+    assert _manager(table).discover(preferred=(NEW,))["scope"]["address"] == NEW
+    assert _manager(table).discover(preferred=(OLD,))["scope"]["address"] == OLD
+
+
+def test_scope_discovery_still_finds_unknown_scope():
+    found = _manager({OLD: None, OTHER: "KEYSIGHT TECHNOLOGIES,MSO-X 4024A,MY99999999,07.60"}).discover()
+    assert found["scope"]["address"] == OTHER
